@@ -192,8 +192,9 @@ def get_binary_information(metadata):
         
         #Black Hole Dictionary
         galid: Host Galaxy ID [None]
-        m1: primary mass [M_sun]
-        m2: secondary mass [M_sun]
+        m1: primary mass, the HEAVIER of the two MBHs just BEFORE they merge [M_sun]
+        m2: secondary mass, the lighter MBH just before the merger [M_sun]
+            (m1 + m2 is used as the remnant mass, so neither may already include the other)
         z: redshift of binary merger [None]
         sepa: separation at merger [proper kpc]
         W: number density [cMpc^-3] i.e. per comoving cubic Mpc 
@@ -203,7 +204,8 @@ def get_binary_information(metadata):
         mstar: host galaxy stellar mass at merger or just after it [M_sun]
         zgal: redshift [None]
         R50: half-mass radius or effective radius [proper kpc]; np.nan if it cannot be
-            computed (e.g. too few star particles)
+            computed (e.g. too few star particles). Say in metadata['Comments'] whether it is
+            3D or projected
         mhalo: DARK MATTER mass of the host (sub)halo at merger or just after. Not the total
             mass, and not M200 of a parent group [M_sun]
         galpos: Must be exactly 'central' or 'satellite' for every binary [string]
@@ -229,7 +231,8 @@ def get_binary_information(metadata):
             mstar/zgal, with X = 10 Myr if zgal > 10 and X = 100 Myr if zgal <= 10 (see the
             StellarMassFormedWindow* metadata). Count the stars in mstar whose formation time
             is inside the window, using their initial mass. 0 is valid (no star formation in
-            the window). If your model only provides an SFR averaged over the window, use
+            the window). Because initial masses are used, it can slightly exceed mstar in very
+            young galaxies. If your model only provides an SFR averaged over the window, use
             SFR x X. [M_sun]
         total_mass: dark matter + gas + stars for the same object as mhalo
             (used for consistency checks) [M_sun]

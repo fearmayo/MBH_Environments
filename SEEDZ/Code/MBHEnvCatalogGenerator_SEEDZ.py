@@ -126,9 +126,14 @@ def input_data(feedback):
         'StellarMassFormedWindowLowZ': 100.0,         # window X [Myr] when z <= split
         'StellarMassFormedWindowRedshiftSplit': 10.0, # the redshift split between the two windows
 
-        # ---- Free-text descriptions (TODO: John to check/replace before release)
-        'MergerCriteria': "TODO: describe the SEEDZ MBH merger criterion.",
-        'Comments': "TODO: any SEEDZ-specific notes (seeding, MBH dynamics, feedback variant).",
+        # ---- Free-text descriptions
+        'MergerCriteria': (
+            "Two MBHs merge once their accretion radii overlap and they are gravitationally bound. Mergers "
+            "are instantaneous: no delay is added for the unresolved inspiral. Recoil kicks are not included."),
+        'Comments': (
+            "Seeding is based on a mass-flux prescription and includes both heavy and light seeds. MBH "
+            "dynamics include dynamical friction. Each entry is one merger, so a galaxy that hosts several "
+            "mergers appears several times."),
         'HostDefinition': (
             "Host = the Subfind subhalo within 0.5 kpc of the MBH, if it has dark matter and stars: bound "
             "gas, DM and stars, centred on the subhalo. Otherwise everything within 1 kpc of the MBH. Stars "

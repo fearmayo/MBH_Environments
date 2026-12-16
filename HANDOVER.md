@@ -90,7 +90,6 @@ Note for the group: if R50 is a 3D stellar half-mass radius, M_star(<R50) = M_st
 4. **BHs counted as stars** (dead PopIII sinks).
 
 ## Open items
-- `MergerCriteria` and `Comments` in the SEEDZ generator are still TODO: text needed from John.
 - FullFeedback may be very small: in the Normal1 test only 3 of 18 mergers survived the cuts.
 - SN feedback: the Normal1 WeakFeedback snapshot checked (150) was built without `SNE_PURE_MOMENTUM`, while
   NoFeedback and FullFeedback (155) have it. UNVERIFIED whether this is intended or affects other runs.

@@ -11,12 +11,15 @@ SEEDZ has 9 simulations (Normal1, Normal2, Rarepeak x NoFeedback, WeakFeedback, 
 3 catalogues, one per feedback model, each combining the three regions.
 
 ## Current state (16 Dec 2026)
-- The code produces all 13 fields. The whole chain was tested on Rarepeak_FullFeedback (except the sink
-  pickle rebuild, whose code is unchanged).
-- `python MergerPipeline.py` was started on 16 Dec 10:40 for all 9 simulations, logging to
-  `SEEDZ/Code/pipeline_20261216.log`. Order: NoFeedback (extraction only) -> its catalogue and plots ->
-  WeakFeedback -> FullFeedback. Check progress with `grep -E "OK\]|FAILED|PROGRESS" pipeline_20261216.log`.
-- Do not use the NoFeedback catalogue dated before the one this run writes (see "Bugs fixed").
+- The code produces all 13 fields, and the pipeline has run for all 9 simulations (16 Dec, 4.3 hours,
+  log in `SEEDZ/Code/pipeline_20261216.log`). All three catalogues pass validation:
+
+  | | NoFeedback | WeakFeedback | FullFeedback |
+  |---|---|---|---|
+  | Mergers found | 5966 | 1233 | 134 |
+  | Mergers in catalogue | 4111 | 800 | 27 |
+
+- The runs stop at different redshifts, so merger counts cannot be compared directly between models.
 
 ## Files
 | File | What it does |
@@ -91,14 +94,19 @@ Note for the group: if R50 is a 3D stellar half-mass radius, M_star(<R50) = M_st
 4. **BHs counted as stars** (dead PopIII sinks).
 
 ## Open items
-- FullFeedback may be very small: in the Normal1 test only 3 of 18 mergers survived the cuts.
-- Check the other SEEDZ metadata values, e.g. `SpatialResolution`, `MaxRedshift` (20, but mergers reach z = 27).
+- FullFeedback has only 27 mergers: 104 of 134 have low-resolution DM within 1 kpc of the MBH (none between
+  1 and 10 kpc, so loosening the 5 kpc cut to 1 kpc recovers nothing). All 59 excluded
+  MBHs also FORMED within 0.6 kpc of low-resolution DM (the kept ones: > 17 kpc), and the logged positions
+  match the snapshots to 15 pc. Conclusion: the cut is right. Open question for the simulation side: should
+  MBHs be allowed to form there at all?
 - Each merger is its own entry, so one galaxy can appear many times (5966 NoFeedback mergers, 2353 BHs).
 - Tell the groups the halo-mass, total-mass and mass-formed definitions; state that R50 is 3D;
   L-Galaxies may need guidance on "total mass" for a SAM.
 - `nohup.out` is tracked by git and is now 256 MB, over GitHub's 100 MB limit: do not commit it.
 
 ## Settled
+- Metadata: `Reference` is "N/A", `MaxRedshift` 20, `SpatialResolution` 5 pc/h comoving (John, 16 Dec 2026).
+  Mergers above z = 20 are kept (59 NoFeedback, 20 WeakFeedback).
 - SN feedback is thermal in all runs (John, 16 Dec 2026). Samples of `supernovas.txt` from the 7 runs that have
   one show only scheme 1 (thermal); Normal1 WeakFeedback and Rarepeak FullFeedback have no such log. The build
   flags in the snapshots (`SNE_PURE_MOMENTUM` etc.) differ between runs but do not reflect what was used.

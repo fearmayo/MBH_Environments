@@ -100,7 +100,7 @@ def input_data(feedback):
         'Contributor': ["John Regan", "Daxal Mehta", "Lewis Prole"],
         'Email': ["john.regan@mu.ie"],
         'Principal': ["John Regan"],
-        'Reference': ["DOI1", "DOI2"],
+        'Reference': ["N/A"],
         # OPTIONAL:
         'Website': ["None"],
 

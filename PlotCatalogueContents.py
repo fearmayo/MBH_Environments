@@ -2,6 +2,7 @@
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
+import argparse
 import logging
 
 logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -29,104 +30,141 @@ plt.rcParams["axes.unicode_minus"] = False
 
 
 # ============================================================
+# FIELDS TO PLOT
+# ============================================================
+
+# Host-galaxy fields: (axis label, log x-axis?). One figure per catalogue version.
+V1_FIELDS = {
+    "HostGalaxyStellarMass":       (r"Stellar Mass [$\rm{M_\odot}$]", True),
+    "HostGalaxyHaloMass":          (r"Halo (DM) Mass [$\rm{M_\odot}$]", True),
+    "HostGalaxyMetallicity":       (r"Mass-Weighted Gas Metallicity [$\rm{Z/Z_\odot}$]", True),
+    "HostGalaxyR50":               (r"$R_{50}$ [kpc]", True),
+    "HostGalaxyRedshift":          ("Redshift", False),
+    "HostGalaxyPosition":          ("Central / satellite", False),
+}
+V2_FIELDS = {
+    "HostGalaxyGasFraction":       (r"Gas Fraction $M_{\rm gas}/(M_{\rm gas}+M_*)$", False),
+    "HostGalaxyStellarDensityR50": (r"$\rho_*(<R_{50})$ [$\rm{M_\odot\,kpc^{-3}}$]", True),
+    "HostGalaxyGasDensityR50":     (r"$n_{\rm gas}(<R_{50})$ [$\rm{cm^{-3}}$]", True),
+    "HostGalaxyVoverSigmaR50":     (r"$V/\sigma$ at $R_{50}$", True),
+    "HostGalaxySersicIndex":       ("Sersic index $n$", False),
+    "HostGalaxyStellarMassFormed": (r"Stellar Mass Formed (10/100 Myr) [$\rm{M_\odot}$]", True),
+    "HostGalaxyTotalMass":         (r"Total Mass [$\rm{M_\odot}$]", True),
+}
+
+# Values at or below this are not drawn (they are counted in the terminal output).
+# Metallicity: simulations give pristine gas a tiny floor value (e.g. 1e-20), which would
+# otherwise squash every real value into one corner of the panel.
+# Stellar mass: below 1e4 Msun a host is only a handful of star particles, i.e. not resolved.
+MIN_PLOTTED = {"HostGalaxyMetallicity": 1e-10, "HostGalaxyStellarMass": 1e4}
+
+BH_LABEL = r"BH Remnant Mass [$\rm{M_\odot}$]"
+
+
+# ============================================================
 # LOAD CATALOG
 # ============================================================
 
 def load_catalog(filename):
+    """Returns the BH remnant mass (m1 + m2) and a dict of the host-galaxy fields in the file."""
     with h5py.File(filename, "r") as f:
-
-        # --- BH masses (from binaries) ---
-        BH_Primary = np.array(f["Binaries"]["PrimaryMass"])
-        BH_Secondary = np.array(f["Binaries"]["SecondaryMass"])
-        # --- Galaxy properties ---
-        Z = np.array(f["HostGalaxy"]["HostGalaxyMetallicity"])
-        MStellar = np.array(f["HostGalaxy"]["HostGalaxyStellarMass"])
-        Redshift = np.array(f["HostGalaxy"]["HostGalaxyRedshift"])
-
-    return BH_Primary, BH_Secondary, Z, MStellar, Redshift
+        remnant = np.array(f["Binaries"]["PrimaryMass"]) + np.array(f["Binaries"]["SecondaryMass"])
+        gal = f["HostGalaxy"]
+        fields = {key: np.array(gal[key]) for key in (*V1_FIELDS, *V2_FIELDS) if key in gal}
+    if "HostGalaxyPosition" in fields:
+        fields["HostGalaxyPosition"] = np.array(
+            [p.decode() if isinstance(p, bytes) else str(p) for p in fields["HostGalaxyPosition"]])
+    return remnant, fields
 
 
 # ============================================================
 # PLOTTING
 # ============================================================
 
-def make_plots(BH_Primary, BH_Secondary, Z, MStellar, Redshift):
-    logging.info(f"Number of merger systems before masking: {len(BH_Primary)}")
+def plot_position(ax, position, remnant, bh_ok):
+    """Central/satellite is a label, not a number: show the BH mass distribution of each."""
+    bins = np.logspace(np.log10(remnant[bh_ok].min()), np.log10(remnant[bh_ok].max()), 40)
+    for label, colour in (("central", "#440154"), ("satellite", "#22a884")):
+        m = bh_ok & (position == label)
+        ax.hist(remnant[m], bins=bins, histtype="step", linewidth=2.5, color=colour,
+                label=f"{label} ({int(m.sum())})")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel(BH_LABEL, fontsize=16)
+    ax.set_ylabel("Galaxies", fontsize=16)
+    ax.legend(fontsize=13, frameon=False)
 
-    print("BH_Primary = ", BH_Primary)
-    print("BH_Secondary = ", BH_Secondary)
-    print("MStellar = ", MStellar)
-    print("Z = ", Z)
-    # ---- Mask invalid values ----
-    mask = (BH_Primary > 0) & (BH_Secondary > 0) & (Z > 0) & (MStellar > 0) & \
-       np.isfinite(BH_Primary) & np.isfinite(BH_Secondary) & np.isfinite(Z) & np.isfinite(MStellar)
 
-    
-    BH_Primary = BH_Primary[mask]
-    BH_Secondary = BH_Secondary[mask]
-    RemnantBHMass = BH_Primary + BH_Secondary
-    Z  = Z[mask]
-    MStellar = MStellar[mask]
-    Redshift = Redshift[mask]
+def make_figure(remnant, fields, field_info, outfile):
+    """One panel per field of field_info present in the catalogue, against BH remnant mass.
+    Each panel masks its own field separately (NaN = not computed for that binary)."""
+    keys = [k for k in field_info if k in fields]
+    if not keys:
+        logging.info(f"No fields for {outfile} in this catalogue - skipping it")
+        return
 
-    
-    logging.info(f"Number of merger systems after masking: {len(BH_Primary)}")
-    print("Stellar Masses (min %e, max %e) " % (MStellar.min(), MStellar.max()))
-    print("BH Masses (min %e, max %e) " % (RemnantBHMass.min(), RemnantBHMass.max()))
-    print("Mass Weighted Metallicities (min %e, max %e) " % (Z.min(), Z.max()))
-    # ---- Plot 1: BH Mass vs Metallicity ----
-    plt.figure(figsize=(10,6))
-    #plt.scatter(Z, RemnantBHMass, s=20, alpha=0.7, color="tab:blue")
-    print(Z.min(), Z.max())
-   
-    plt.hexbin(Z, RemnantBHMass, gridsize=60, cmap='viridis',xscale='log', yscale='log', bins='log')
-    plt.colorbar(label='Galaxies')
-    #plt.xscale("log")
-    #plt.yscale("log")
-    #plt.xlim(1e-5, 1e0)
-    #plt.clim(1, 50)
+    bh_ok = np.isfinite(remnant) & (remnant > 0)
+    ncol = 3
+    nrow = int(np.ceil(len(keys) / ncol))
+    fig, axes = plt.subplots(nrow, ncol, figsize=(7 * ncol, 5.5 * nrow), squeeze=False)
 
-    plt.xlabel(r"Mass-Weighted Gas Metallicity [$\rm{Z/Z_\odot}$]")
-    plt.ylabel(r"BH Remnant Mass [$\rm{M_\odot}$]")
+    for ax, key in zip(axes.flat, keys):
+        label, logx = field_info[key]
+        x = fields[key]
+        if key == "HostGalaxyPosition":
+            plot_position(ax, x, remnant, bh_ok)
+            continue
+        m = bh_ok & np.isfinite(x)
+        n_nan = int((~np.isfinite(x)).sum())
+        n_low = 0
+        if logx:
+            shown = x > MIN_PLOTTED.get(key, 0.0)
+            n_low = int((m & ~shown).sum())
+            m &= shown
+        logging.info(f"{key}: plotted {int(m.sum())}, NaN {n_nan}"
+                     + (f", below plotted range (not shown) {n_low}" if logx else ""))
+        if m.sum() == 0:
+            ax.text(0.5, 0.5, "no finite values", ha="center", va="center", transform=ax.transAxes)
+        else:
+            hb = ax.hexbin(x[m], remnant[m], gridsize=40, cmap='viridis',
+                           xscale='log' if logx else 'linear', yscale='log', bins='log')
+            fig.colorbar(hb, ax=ax, label='Galaxies')
+        if key == "HostGalaxyStellarMass":
+            ax.set_xlim(left=MIN_PLOTTED[key])
+        if key == "HostGalaxyRedshift":
+            ax.invert_xaxis()              # time runs left to right
+        ax.set_xlabel(label, fontsize=16)
+        ax.set_ylabel(BH_LABEL, fontsize=16)
 
-    plt.tight_layout()
-    plt.savefig("Catalogue_BHMass_Metallicity.png")
+    for ax in list(axes.flat)[len(keys):]:
+        ax.set_visible(False)
 
-    # ---- Plot 2: BH Mass vs Stellar Mass ----
-    plt.figure(figsize=(10,6))
-    plt.hexbin(MStellar, RemnantBHMass, gridsize=60, cmap='viridis',xscale='log', yscale='log', bins='log')
-    plt.colorbar(label='Galaxies')
-    plt.xlabel(r"Stellar Mass [$\rm{M_\odot}$]")
-    plt.ylabel(r"BH Remnant Mass [$\rm{M_\odot}$]")
+    fig.tight_layout()
+    fig.savefig(outfile)
+    plt.close(fig)
 
-    plt.tight_layout()
-    plt.savefig("Catalogue_BHMass_StellarMass.png")
 
-    # ---- Plot 3: BH Mass vs Merger Redshift ----
-    plt.figure(figsize=(10,6))
-    plt.hexbin(Redshift, RemnantBHMass,  gridsize=60, cmap='viridis', yscale='log', bins='log')
-    plt.xlim(20, 10)
-    plt.xlabel(r"Redshift")
-    plt.ylabel(r"BH Remnant Mass [$\rm{M_\odot}$]")
-    plt.colorbar(label='Galaxies')
-    plt.tight_layout()
-    plt.savefig("Catalogue_BHMass_Redshift.png")
-
+def plot_catalogue(filename):
+    """Write the V1.0 and V2.0 figures for one catalogue into the current directory."""
+    remnant, fields = load_catalog(filename)
+    logging.info(f"Number of merger systems: {len(remnant)}")
+    make_figure(remnant, fields, V1_FIELDS, "Catalogue_BHMass_V1Fields.png")
+    make_figure(remnant, fields, V2_FIELDS, "Catalogue_BHMass_V2Fields.png")
 
 
 # ============================================================
 # MAIN
 # ============================================================
-
 if __name__ == "__main__":
 
-    filename = "/home/regan/Dropbox/LISA_GW/MBHEnvironments/Catalogues/SEEDZ/MBH_Environment_Catalog_SEEDZ.hdf5"  # change to your actual file name
+    parser = argparse.ArgumentParser(description="Example plots of an MBH Environments catalogue.")
+    parser.add_argument("filename", help="Catalogue HDF5 file")
+    args = parser.parse_args()
+    filename = args.filename
 
     print("Available Datasets:\n")
     with h5py.File(filename, 'r') as f:
         f.visit(print)
     print("\n")
     logging.info(f"Reading catalog: {filename}")
-    BH_Primary, BH_Secondary, Z, MStellar, Redshift = load_catalog(filename)
-
-    make_plots(BH_Primary, BH_Secondary, Z, MStellar, Redshift)
+    plot_catalogue(filename)

@@ -1,26 +1,46 @@
 #!/usr/bin/env python3
 import numpy as np
-import yt
 import h5py
 import pickle
 import glob
+import os
 import logging
-from multiprocessing import Pool, cpu_count
+import multiprocessing as mp
 import matplotlib.pyplot as plt
-
+from catalogue_v2_fields import (SnapshotCells, SnapshotStars, bh_times, compute_v2_fields, half_mass_radius,
+                                 load_lowres_dm, nearest_distance_kpc, stellar_mass_formed)
 
 #Script Purpose
-#loads all merger‑host galaxies from your Step 2 catalogue and, for each snapshot, extracts the gas, stellar, DM, metallicity, R50, and BH remnant mass for each merger event using yt.
+#loads all merger‑host galaxies from your Step 2 catalogue and, for each snapshot, extracts the gas, stellar, DM, metallicity, R50, and BH remnant mass for each merger event.
 #runs these extractions in parallel (one task per snapshot) and writes a pickle file containing a dictionary GalaxyID → {environment properties}.
-#This pickle is the final structured dataset used to generate science plots — no rerunning of the yt extraction is required unless you want to recompute the physical quantities.
+#This pickle is the final structured dataset used to generate science plots — no rerunning of the extraction is required unless you want to recompute the physical quantities.
 #Now also extracts Subfind halo properties (M200, R200, SubhaloMassType) for each merger event.
+
+# ============================================================
+# RUN CONFIGURATION - edit these, then run:  python extract_galaxy_properties_parallel.py
+# (this block is the record of what a given run used)
+# ============================================================
+SNAP_BASE = "/data/daxal/ProductionRuns/Renaissance/Normal1/0.5Mpc/Feedback/"                    # simulation output directory (contains snapdir_NNN and the groups_NNN Subfind dirs)
+FEEDBACK  = "FullFeedback"                    # "FullFeedback" | "WeakFeedback" | "NoFeedback"
+REGION    = "Normal1"                    # "Normal1" | "Normal2" | "Rarepeak"
+
+# Files, all read from / written to the run directory below
+SINKS_FILE      = "sink_particle.pkl"
+MERGERS_FILE    = "mergers.pkl"
+GALAXIES_FILE   = "merger_galaxies.pkl"
+FORMATION_FILE  = "star_formation_table.npz"     # star ID -> formation time, initial mass (build_star_formation_table.py)
+OUTFILE         = "galaxy_properties.pkl"
+OUTFILE_DEBUG   = "galaxy_properties_DEBUG.pkl"   # used instead of OUTFILE when DEBUG = True, so a test run cannot overwrite real results
+
+RUN_DIR = "./%s_%s/" % (REGION, FEEDBACK)         # e.g. ./Normal1_FullFeedback/
 
 # ============================================================
 # CONFIGURATION
 # ============================================================
 R_PROP_KPC = 1.0              # physical radius for environment sampling (aperture)
-DEDUP_RADIUS_KPC = 1.0
-MIN_STARS = 5
+HOSTS_PER_TASK = 64           # mergers of one snapshot handled together by one worker
+N_WORKERS = 32
+MAX_SUBFIND_OFFSET_KPC = 0.5  # use the subhalo only if the BH is this close to its centre
 MAX_MATCH_DIST_KPC = 10.0     # maximum distance for BH-subhalo matching
 DEBUG = False                  # serial mode with limited tasks for debugging; set False for production
 DEBUG_NTASKS = 5              # number of tasks to process in debug mode
@@ -52,21 +72,6 @@ logging.basicConfig(
 # UTILITIES
 # ============================================================
 
-def compute_R50(center_code, pos_code, mass, ds):
-    """Stellar half-mass radius (kpc)."""
-    if len(pos_code) < MIN_STARS:
-        return np.nan
-    center = ds.arr(center_code, "code_length")
-    pos    = ds.arr(pos_code, "code_length")
-    dist   = (pos - center).to("kpc").v
-    dist   = np.linalg.norm(dist, axis=1)
-    idx    = np.argsort(dist)
-    dist_s = dist[idx]
-    mass_s = mass[idx]
-    cum    = np.cumsum(mass_s)
-    return float(dist_s[np.searchsorted(cum, cum[-1]/2)])
-
-
 def compute_metallicity(g_sne, g_mass):
     """Metallicity in Z/Zsun using SneTracerField."""
     Z = np.divide(g_sne, g_mass,
@@ -75,33 +80,6 @@ def compute_metallicity(g_sne, g_mass):
     Z /= 0.02
     Z[Z < 1e-20] = 1e-20
     return Z
-
-
-def deduplicate_galaxies(glist, ds):
-    """Merge galaxies whose BH centers are <1 kpc apart."""
-    unique = []
-    for g in glist:
-        c_code = np.array(g["Center"])  # comoving code_length coordinates
-        c_kpc  = ds.arr(c_code, "code_length").to("kpc").v
-        matched = False
-        for u in unique:
-            if np.linalg.norm(c_kpc - u["center_kpc"]) < DEDUP_RADIUS_KPC:
-                u["galaxy_ids"].append(g["GalaxyID"])
-                u["bh_ids"].append(g["PrimaryID"])
-                u["merger_times"].append(g["MergerTime"])
-                matched = True
-                break
-        if not matched:
-            unique.append({
-                "center_code": c_code,
-                "center_kpc" : c_kpc,
-                "snapshot": g["Snapshot"],
-                "redshift": g["Redshift"],
-                "galaxy_ids": [g["GalaxyID"]],
-                "bh_ids": [g["PrimaryID"]],
-                "merger_times": [g["MergerTime"]],
-            })
-    return unique
 
 
 # ============================================================
@@ -130,6 +108,7 @@ def load_subfind(snap, snap_base):
 
     subhalo_pos, subhalo_mass_type, subhalo_halfrad, subhalo_group_nr = [], [], [], []
     group_r200, group_m200, group_firstsub  = [], [], []
+    subhalo_len, group_len, group_nsubs = [], [], []
 
     for fname in files:
         with h5py.File(fname, "r") as f:
@@ -138,10 +117,13 @@ def load_subfind(snap, snap_base):
                 subhalo_mass_type.append(f["Subhalo/SubhaloMassType"][:])
                 subhalo_halfrad.append(f["Subhalo/SubhaloHalfmassRadType"][:])
                 subhalo_group_nr.append(f["Subhalo/SubhaloGroupNr"][:])
+                subhalo_len.append(f["Subhalo/SubhaloLenType"][:])
             if f["Header"].attrs["Ngroups_ThisFile"] > 0:
                 group_r200.append(f["Group/Group_R_Crit200"][:])
                 group_m200.append(f["Group/Group_M_Crit200"][:])
                 group_firstsub.append(f["Group/GroupFirstSub"][:])
+                group_len.append(f["Group/GroupLenType"][:])
+                group_nsubs.append(f["Group/GroupNsubs"][:])
 
     if not subhalo_pos:
         logging.warning(f"[Subfind snap {snap}] No subhalos found in any file")
@@ -154,6 +136,16 @@ def load_subfind(snap, snap_base):
     group_r200        = np.concatenate(group_r200, axis=0)
     group_m200        = np.concatenate(group_m200, axis=0)
     group_firstsub    = np.concatenate(group_firstsub, axis=0).astype(int) 
+    # Index of each subhalo's first particle, per type. Snapshots are stored group by group, and
+    # within a group subhalo by subhalo, so a subhalo's particles are [offset, offset + length).
+    subhalo_len = np.concatenate(subhalo_len, axis=0).astype(np.int64)
+    group_len   = np.concatenate(group_len, axis=0).astype(np.int64)
+    group_nsubs = np.concatenate(group_nsubs, axis=0).astype(int)
+    group_off   = np.cumsum(group_len, axis=0) - group_len
+    subhalo_off = np.zeros_like(subhalo_len)
+    for g in np.nonzero(group_nsubs > 0)[0]:
+        s = slice(group_firstsub[g], group_firstsub[g] + group_nsubs[g])
+        subhalo_off[s] = group_off[g] + np.cumsum(subhalo_len[s], axis=0) - subhalo_len[s]
     # Positions and radii kept in raw comoving kpc/h for matching
     # Masses converted: code units (1e10 Msun/h) → Msun
     subhalo_mass_msun = subhalo_mass_type * 1e10 / h
@@ -168,19 +160,21 @@ def load_subfind(snap, snap_base):
         "subhalo_group_nr":  subhalo_group_nr,        # (N,) index into group arrays
         "group_r200":        group_r200,              # (M,) comoving kpc/h — converted to physical on output
         "group_m200":        group_m200_msun,         # (M,) Msun
-        "group_firstsub":    group_firstsub,  
+        "group_firstsub":    group_firstsub,
+        "subhalo_len":       subhalo_len,             # (N, 6) particles per type
+        "subhalo_off":       subhalo_off,             # (N, 6) index of the first particle per type
         "h": h, "z": z, "a": a,
     }
 
 
-def match_bh_to_subhalo(bh_pos_code, ds, subfind):
+def match_bh_to_subhalo(bh_pos_code, subfind):
     """
     Match a BH position to the nearest subhalo.
     All positions are in comoving kpc/h for consistent matching.
     Radii converted to physical kpc on output.
     Returns match dict or None if no subhalo within MAX_MATCH_DIST_KPC (physical kpc).
     Note: SubhaloMassType[:,5] includes both BH sinks and stellar sinks —
-    use existing is_star decontamination for clean stellar mass from Type5.
+    SnapshotStars.bound removes the BHs.
     """
     h = subfind["h"]
     a = subfind["a"]
@@ -213,6 +207,9 @@ def match_bh_to_subhalo(bh_pos_code, ds, subfind):
         "group_idx":       group_idx,
         "R200_kpc":        r200_phys,
         "M200_Msun":       float(subfind["group_m200"][group_idx]),
+        "SubhaloPos":      subfind["subhalo_pos"][idx],         # (3,) comoving kpc/h
+        "SubhaloOffset":   subfind["subhalo_off"][idx],
+        "SubhaloLen":      subfind["subhalo_len"][idx],
         "SubhaloMassType": subfind["subhalo_mass_type"][idx],   # (6,) Msun, all types
         "SubhaloHalfRad":  halfrad_phys,                        # (6,) physical kpc
         "Position": position_label,
@@ -223,255 +220,89 @@ def match_bh_to_subhalo(bh_pos_code, ds, subfind):
 # PROCESS ONE SNAPSHOT
 # ============================================================
 
+# Large read-only inputs, set in extract_galaxy_properties before the workers are forked, so that
+# they are shared with the workers instead of being copied to them with every task.
+SHARED = {}
+
+
 def process_snapshot(args):
-    snap, galaxies, snap_base, sinks, mergers_by_id = args
+    """Extract the hosts of a list of mergers that all belong to one snapshot."""
+    snap, galaxies, snap_base = args
+    sinks, bh_time = SHARED["sinks"], SHARED["bh_time"]
+    mergers_by_id, formation = SHARED["mergers_by_id"], SHARED["formation"]
 
-    logging.info(f"[Snapshot {snap}] Loading snapshot...")
-    ds = yt.load(f"{snap_base}/snapdir_{snap:03d}/snap_{snap:03d}.0.hdf5")
-    ad = ds.all_data()
-    h = ds.hubble_constant
-
-    logging.info(f"[Snapshot {snap}] Preloading particle fields...")
-
-    # Gas
-    gas_pos  = ad[("PartType0","Coordinates")].v       # code_length
-    gas_mass = ad[("PartType0","Masses")].to("Msun").v
-    gas_sne  = ad[("PartType0","SneTracerField")].v
-
-    # DM
-    try:
-        dm_pos  = ad[("PartType1","Coordinates")].v
-        dm_mass = ad[("PartType1","Masses")].to("Msun").v
-    except:
-        dm_pos  = np.zeros((0,3))
-        dm_mass = np.zeros(0)
-
-    # Stars (Type 4) (inactive PopII stars)
-    star4_pos  = ad[("PartType4","Coordinates")].v
-    star4_mass = ad[("PartType4","Masses")].to("Msun").v
-
-    # PartType5 (active PopII, PopIII, BHs)
-    p5_pos  = ad[("PartType5","Coordinates")].v
-    p5_mass = ad[("PartType5","Masses")].to("Msun").v
-    p5_ids  = ad[("PartType5","ParticleIDs")].v.astype(int)
-
-    # Deduplicate galaxies
-    unique = deduplicate_galaxies(galaxies, ds)
-    logging.info(f"[Snapshot {snap}] Unique galaxies: {len(unique)}")
-
-    # classify PartType5 into stars vs BH
-    is_star = []
-    for pid in p5_ids:
-        if pid in sinks:
-            t = sinks[pid]["meta"]["Type"]
-            is_star.append(t not in ("MBH", "BH", 3))
-        else:
-            is_star.append(True)
-    is_star = np.array(is_star)
-
-    # combined stars (Type4 + Type5 stars only)
-    star_pos  = np.vstack([star4_pos, p5_pos[is_star]])
-    star_mass = np.concatenate([star4_mass, p5_mass[is_star]])
-
-    # ---- Load Subfind for this snapshot ----
-    subfind = load_subfind(snap, snap_base)
+    logging.info(f"[Snapshot {snap}] Loading snapshot for {len(galaxies)} mergers...")
+    gas       = SnapshotCells(snap_base, snap, 0, extra=("SneTracerField",))
+    dm        = SnapshotCells(snap_base, snap, 1)
+    snapstars = SnapshotStars(snap_base, snap, bh_time)
+    lowres    = load_lowres_dm(snap_base, snap)
+    subfind   = load_subfind(snap, snap_base)
     if subfind is None:
-        logging.warning(f"[Snapshot {snap}] No Subfind data available — Subfind quantities will be NaN")
+        logging.warning(f"[Snapshot {snap}] No Subfind data available - using the aperture for every host")
 
     results = {}
 
-    for idx, g in enumerate(unique):
+    # One entry per merger: mergers that share a host are separate binaries, so they are not merged
+    for g in galaxies:
 
-        galID = min(g["galaxy_ids"])
-        z     = g["redshift"]
-        center_code = g["center_code"]   # comoving ckpc/h
+        galID = g["GalaxyID"]
+        z     = g["Redshift"]
+        center_code = np.array(g["Center"], float)   # BH position, comoving ckpc/h
 
-        # ---- 1 kpc aperture region (keep for comparison) ----
-        center_yt = ds.arr(center_code, "code_length")
-        region    = ds.sphere(center_yt, (R_PROP_KPC, "kpc"))
-
-        # ---- Aperture gas properties ----
-        Mgas_ap = float(region[("PartType0","Masses")].to("Msun").sum())
-
-        if Mgas_ap > 0:
-            sne   = region[("PartType0","SneTracerField")].v
-            gmass = region[("PartType0","Masses")].v
-            Zarr  = compute_metallicity(sne, gmass)
-            Zmw   = float((Zarr * gmass).sum() / gmass.sum())
-            Zmin  = float(np.nanmin(Zarr))
-            Zmax  = float(np.nanmax(Zarr))
-        else:
-            Zmw = Zmin = Zmax = np.nan
-
-        # ---- Aperture DM ----
-        if ("PartType1","Masses") in ds.field_list:
-            try:
-                Mdm_ap = float(region[("PartType1","Masses")].to("Msun").sum())
-            except yt.utilities.exceptions.YTFieldNotFound:
-                Mdm_ap = np.nan
-        else:
-            Mdm_ap = np.nan
-
-        # ---- Aperture stellar mass (Type4 only — conservative) ----
-        Mstar_ap = float(region[("PartType4","Masses")].to("Msun").sum())
-
-        # ---- Aperture R50 ----
-
-        # Get stars within aperture region only
-        region_star4_pos  = np.asarray(region[("PartType4", "Coordinates")].v)
-        region_star4_mass = np.asarray(region[("PartType4", "Masses")].to("Msun").v, dtype=float)
-        
-        region_p5_pos     = np.asarray(region[("PartType5", "Coordinates")].v)
-        region_p5_mass    = np.asarray(region[("PartType5", "Masses")].to("Msun").v, dtype=float)
-        region_p5_ids     = np.asarray(region[("PartType5", "ParticleIDs")].v, dtype=int)
-        
-        is_star_region = np.array([
-            sinks[pid]["meta"]["Type"] not in ("MBH", "BH", 3)
-            if pid in sinks else True
-            for pid in region_p5_ids
-        ], dtype=bool)
-        
-        # Safety: ensure mask is a proper 1D boolean array
-        is_star_region = np.atleast_1d(np.asarray(is_star_region, dtype=bool))
-        region_p5_mass = np.atleast_1d(region_p5_mass)
-        region_p5_pos  = np.atleast_2d(region_p5_pos)
-        
-        # Optional sanity check
-        if region_p5_mass.shape[0] != is_star_region.shape[0]:
-            raise ValueError(
-                f"Mask length mismatch: region_p5_mass={region_p5_mass.shape[0]}, "
-                f"is_star_region={is_star_region.shape[0]}"
-            )
-
-        # Build combined stellar arrays safely
-        if region_p5_mass.size > 0 and np.any(is_star_region):
-            region_star_mass = np.concatenate([
-                region_star4_mass,
-                region_p5_mass[is_star_region]
-            ])
-            
-            region_star_pos = np.vstack([
-                region_star4_pos,
-                region_p5_pos[is_star_region]
-            ]) if region_star4_pos.size > 0 else region_p5_pos[is_star_region]
-        else:
-            region_star_mass = region_star4_mass
-            region_star_pos  = region_star4_pos
-            
-        R50_ap = compute_R50(center_code, region_star_pos, region_star_mass, ds)
-
-        # ---- BH MASS ----
-        BH_id = g["bh_ids"][0]
-        a_snap = 1/(1+z)
-        
+        # ---- BH masses: the merger entry of this BH ----
+        BH_id = g["PrimaryID"]
         if BH_id not in sinks:
             logging.warning(f"[Snapshot {snap}] BH id {BH_id} not found in sinks. Skipping galaxy {galID}.")
             continue
-
-        print("Extracting BH massses.....")
-            
-        # Then per BH, look up the matching merger entry
-        bh_mergers = mergers_by_id[BH_id]
-        matched_merger = next((m for m in bh_mergers if abs(m["Time"] - g["merger_times"][0]) < 1e-6), None)
+        matched_merger = next((m for m in mergers_by_id[BH_id] if abs(m["Time"] - g["MergerTime"]) < 1e-6), None)
         assert matched_merger is not None, \
-            f"BH {BH_id}: no merger found with Time={g['merger_times']} — upstream data error"
-        
-        BH_PrimaryMass      = matched_merger["M1"]
-        BH_RemnantMass      = matched_merger["M1"] + matched_merger["M2"]
-        print("M2 (secondary) = %e Msun  M1 (primary) = %e Msun" % (matched_merger["M2"], BH_PrimaryMass))
-        # ---- Subfind matching ----
-        M200         = np.nan
-        R200_kpc     = np.nan
-        Mstar_sub    = np.nan  # Type4 + decontaminated Type5 stellar mass within R200
-        Mgas_sub     = np.nan  # SubhaloMassType[:,0]
-        Mdm_sub      = np.nan  # SubhaloMassType[:,1]
-        R50_sub      = np.nan  # SubhaloHalfmassRadType[:,4]
-        match_dist   = np.nan
-        subfind_matched = False
-        Position = "satellite"
-        
-        if subfind is not None:
-            match = match_bh_to_subhalo(center_code, ds, subfind)
-            if match is not None:
-                subfind_matched = True
-                match_dist   = match["match_dist_kpc"]
-                M200         = match["M200_Msun"]
-                R200_kpc     = match["R200_kpc"]
-                Mgas_sub     = float(match["SubhaloMassType"][0])
-                Mdm_sub      = float(match["SubhaloMassType"][1])
-                R50_sub      = float(match["SubhaloHalfRad"][4])  # stellar half-mass rad (Type4)
-                Position     = match["Position"] 
+            f"BH {BH_id}: no merger found with Time={g['MergerTime']} - upstream data error"
+        BH_PrimaryMass = matched_merger["M1"]
+        BH_RemnantMass = matched_merger["M1"] + matched_merger["M2"]
 
-                # Stellar mass = SubhaloMassType[:,4] (dormant Type4)
-                #              + decontaminated Type5 stellar mass within R200
-                # SubhaloMassType[:,5] lumps BH sinks + stellar sinks so we can't use it directly
-                Mstar4_sub = float(match["SubhaloMassType"][4])
-                try:
-                    region_r200  = ds.sphere(center_yt, (R200_kpc, "kpc"))
-                    p5_ids_r200  = region_r200[("PartType5","ParticleIDs")].v.astype(int)
-                    p5_mass_r200 = region_r200[("PartType5","Masses")].to("Msun").v
-                    is_star_r200 = np.array([
-                        sinks[pid]["meta"]["Type"] not in ("MBH","BH",3)
-                        if pid in sinks else True
-                        for pid in p5_ids_r200
-                    ], dtype=bool)
-                    Mstar5_sub = float(p5_mass_r200[is_star_r200].sum())
-                except Exception as e:
-                    logging.warning(f"[Snapshot {snap}] Type5 stellar mass within R200 failed: {e}")
-                    Mstar5_sub = 0.0
+        # ---- Distance to the nearest low-resolution DM particle (the generator drops hosts that
+        #      are not well inside the high-resolution region) ----
+        lowres_dist = nearest_distance_kpc(lowres, center_code, snapstars.box, snapstars.kpc)
 
-                Mstar_sub = Mstar4_sub + Mstar5_sub
-
-        # ---- DEBUG (first 5 galaxies per snapshot) ----
-        if idx < 5:
-            print("\n------ DEBUG SNAPSHOT", snap, " GALAXY", galID, " ------")
-            print("z =", z)
-            print("BH id:", BH_id)
-            print("BH Type:", sinks[BH_id]["meta"]["Type"] if BH_id in sinks else "unknown")
-            print("BH Remnant Mass (Msun): %e" % (BH_RemnantMass))
-            print("BH Primary Mass (Msun): %e" % (BH_PrimaryMass))
-            #print("BH Secondary Mass (Msun): %e" % (BH_SecondaryMass))
-            print(f"--- Aperture ({R_PROP_KPC} kpc) ---")
-            print("Gas mass: %e" % (Mgas_ap))
-            # Type5 stellar mass within 1 kpc aperture
-            region_p5_ids  = region[("PartType5","ParticleIDs")].v.astype(int)
-            region_p5_mass = region[("PartType5","Masses")].to("Msun").v
-            is_star_ap = np.array([
-                sinks[pid]["meta"]["Type"] not in ("MBH","BH",3)
-                if pid in sinks else True
-                for pid in region_p5_ids
-            ], dtype=bool)
-            Mstar5_ap = float(region_p5_mass[is_star_ap].sum())
-            print(f"Stellar mass (Type4): {Mstar_ap:.3e}  Type5_stars: {Mstar5_ap:.3e}  Total: {Mstar_ap + Mstar5_ap:.3e}")
-            print("Metallicity mass-weighted:", Zmw)
-            print("R50 (kpc):", R50_ap)
-            print("--- Subfind ---")
-            print("Matched:", subfind_matched, f"(dist={match_dist:.2f} kpc)" if subfind_matched else "")
-            print("M200 (Msun): %e" % (M200))
-            print("R200 (kpc):", R200_kpc)
-            print("Subfind Mstar (Msun):", Mstar_sub, f"(Type4={Mstar4_sub:.3e}, Type5_stars={Mstar5_sub:.3e})" if subfind_matched else "")
-            print("Subfind Mgas (Msun): %e" % (Mgas_sub))
-            print("Subfind R50 (kpc):", R50_sub)
-
-
-
-
-        #Need to decide what to write to the results
-        print("match_dist = %f kpc\t" % (match_dist), "subfind_matched = ", subfind_matched)
-       
-        if((match_dist > 0.5) or (subfind_matched==False)):  #somewhat arbitrary but reasonable for high-z for cases where subfind clearly failing
-            print("Using Aperature values")
-            Mstar = Mstar_ap
-            Mgas = Mgas_ap
-            Mdm = Mdm_ap
-            R50 = R50_ap
+        # ---- 1 kpc aperture around the BH: gas metallicity (all hosts) and gas/DM masses ----
+        ap   = gas.sphere(center_code, R_PROP_KPC)
+        Mgas = float(ap["mass"].sum())
+        if Mgas > 0:
+            Zarr = compute_metallicity(gas.extra["SneTracerField"][ap["idx"]], gas.mass[ap["idx"]])
+            Zmw  = float((Zarr * ap["mass"]).sum() / Mgas)
+            Zmin = float(np.nanmin(Zarr))
+            Zmax = float(np.nanmax(Zarr))
         else:
-            print("Using subfind values")
-            Mstar = Mstar_sub
-            Mgas = Mgas_sub
-            Mdm = Mdm_sub
-            R50 = R50_sub
-           
+            Zmw = Zmin = Zmax = np.nan
+        Mdm = float(dm.sphere(center_code, R_PROP_KPC)["mass"].sum())
+
+        # ---- Subfind host: closest subhalo within 0.5 kpc that has dark matter and stars.
+        #      Zero-DM subhalos are bound gas/star clumps, not the host. ----
+        match = match_bh_to_subhalo(center_code, subfind) if subfind is not None else None
+        Position   = match["Position"] if match is not None else "satellite"
+        match_dist = match["match_dist_kpc"] if match is not None else np.nan
+        stars = None
+        if match is not None and match_dist <= MAX_SUBFIND_OFFSET_KPC and match["SubhaloMassType"][1] > 0:
+            bound = snapstars.bound(match["SubhaloOffset"], match["SubhaloLen"],
+                                    match["SubhaloPos"], match["SubhaloMassType"])
+            if len(bound["mass"]) > 0:
+                stars = bound
+        UsedSubfindValues = stars is not None
+
+        if UsedSubfindValues:
+            Mgas, Mdm = float(match["SubhaloMassType"][0]), float(match["SubhaloMassType"][1])
+            host_center = match["SubhaloPos"]
+        else:
+            stars = snapstars.sphere(center_code, R_PROP_KPC)
+            host_center = center_code
+
+        # ---- Everything stellar comes from the one star list ----
+        Mstar = float(stars["mass"].sum())
+        R50   = half_mass_radius(stars)
+        v2    = compute_v2_fields(gas, host_center, R50, stars)
+        StellarMassFormed = (np.nan if formation is None
+                             else stellar_mass_formed(stars["ids"], stars["mass"], snap, formation))
+
         # ---- Save ----
         results[galID] = {
             "GalaxyID": galID,
@@ -487,9 +318,20 @@ def process_snapshot(args):
             "GasMetallicity_Min": Zmin,
             "GasMetallicity_Max": Zmax,
             "R50_kpc": R50,
-            "Position": Position,  
+            "Position": Position,
+            "UsedSubfindValues": UsedSubfindValues,
+            "MatchDist_kpc": match_dist,                             # BH to subhalo centre
+            "NStarParticles": len(stars["mass"]),
+            "LowResDM_dist_kpc": lowres_dist,                        # BH to nearest low-res DM particle
+            "StellarDensity_VolR50": v2["StellarDensity_VolR50"],   # Msun kpc^-3, proper
+            "GasDensity_VolR50": v2["GasDensity_VolR50"],           # cm^-3, proper
+            "VoverSigma_R50": v2["VoverSigma_R50"],
+            "SersicIndex": v2["SersicIndex"],
+            "StellarMassFormed": StellarMassFormed,                  # Msun
         }
-      
+        print(f"[Snapshot {snap}] galaxy {galID}: {'Subfind ' + Position if UsedSubfindValues else 'aperture'}  "
+              f"M*={Mstar:.3e} N*={len(stars['mass'])} Mgas={Mgas:.3e} Mdm={Mdm:.3e} R50={R50:.3g} kpc  "
+              f"low-res DM at {lowres_dist:.2f} kpc", flush=True)
 
     return results
 
@@ -499,16 +341,16 @@ def process_snapshot(args):
 
 def extract_galaxy_properties(
         snap_base, base,
-        galaxies_file="merger_galaxies.pkl",
-        sinks_file="sink_particle.pkl",
-        outfile="galaxy_properties.pkl"
+        galaxies_file=GALAXIES_FILE,
+        sinks_file=SINKS_FILE,
+        outfile=OUTFILE
     ):
 
     logging.info("Loading sinks...")
     from DataReader import Reader
     R = Reader(base)
     sinks = R.pickle_reader(sinks_file)["data"]
-    merger_file = base+"mergers.pkl"
+    merger_file = base+MERGERS_FILE
     galaxies_file = base+galaxies_file
     with open(merger_file, "rb") as f:
         mergers = pickle.load(f)
@@ -557,21 +399,43 @@ def extract_galaxy_properties(
     with open(galaxies_file, "rb") as f:
         galaxies = pickle.load(f)
 
-    # One task per merger, processed at the correct snapshot
-    tasks = [(g["Snapshot"], [g], snap_base, sinks, mergers_by_id) for g in galaxies]
+    # Star formation-time lookup for HostGalaxyStellarMassFormed (NaN if not built yet)
+    formation_path = base + FORMATION_FILE
+    if os.path.exists(formation_path):
+        with np.load(formation_path) as t:
+            formation = {k: t[k] for k in t.files}
+        logging.info(f"Loaded {formation_path}: {len(formation['snapshots'])} snapshots, "
+                     f"{len(formation['known_ids'])} known stars")
+    else:
+        formation = None
+        logging.warning(f"{formation_path} not found - StellarMassFormed will be NaN "
+                        "(run build_star_formation_table.py first)")
+
+    SHARED.update(sinks=sinks, bh_time=bh_times(sinks), mergers_by_id=mergers_by_id, formation=formation)
+
+    # Each task is up to HOSTS_PER_TASK mergers of one snapshot, so a snapshot is loaded once per task
+    by_snap = defaultdict(list)
+    for g in galaxies:
+        by_snap[g["Snapshot"]].append(g)
+    tasks = [(snap, gs[i:i + HOSTS_PER_TASK], snap_base)
+             for snap, gs in sorted(by_snap.items()) for i in range(0, len(gs), HOSTS_PER_TASK)]
 
     if DEBUG:
         logging.info(f"DEBUG MODE: running serially on first {DEBUG_NTASKS} tasks")
         results_list = [process_snapshot(task) for task in tasks[:DEBUG_NTASKS]]
     else:
-        workers = min(32, len(tasks))
-        logging.info(f"Using {workers} workers for {len(tasks)} mergers")
-        with Pool(workers) as pool:
-            results_list = pool.map(process_snapshot, tasks)
+        workers = min(N_WORKERS, len(tasks))
+        logging.info(f"Using {workers} workers for {len(galaxies)} mergers in {len(tasks)} tasks")
+        with mp.get_context("fork").Pool(workers) as pool:      # fork: workers share SHARED
+            results_list = []
+            for r in pool.imap_unordered(process_snapshot, tasks):
+                results_list.append(r)
+                logging.info(f"PROGRESS {len(results_list)}/{len(tasks)} tasks done")
 
     results = {}
     for r in results_list:
         results.update(r)
+    results = dict(sorted(results.items()))
 
     with open(outfile, "wb") as f:
         pickle.dump(results, f)
@@ -613,18 +477,31 @@ def extract_galaxy_properties(
     return results
 
 # ============================================================
+def run_extraction(snap_base, region, feedback):
+    """Run the extraction for one region/feedback and leave the output pickle in its run directory.
+    Called by the __main__ block below (with the constants at the top) and by MergerPipeline.py."""
+    import shutil
+
+    run_dir = "./%s_%s/" % (region, feedback)
+    # Fail early on a typo or an unset value, rather than deep into the run
+    if feedback not in ("FullFeedback", "WeakFeedback", "NoFeedback"):
+        raise ValueError("feedback must be FullFeedback, WeakFeedback or NoFeedback, got '%s'" % feedback)
+    if region not in ("Rarepeak", "Normal1", "Normal2"):
+        raise ValueError("region must be Rarepeak, Normal1 or Normal2, got '%s'" % region)
+    if not snap_base or not os.path.isdir(snap_base):
+        raise ValueError("snap_base '%s' is not a directory" % snap_base)
+    if not os.path.isdir(run_dir):
+        raise ValueError("Run directory %s not found - run from the directory that contains it" % run_dir)
+
+    outfile = OUTFILE_DEBUG if DEBUG else OUTFILE
+    logging.info("RUN CONFIG: SNAP_BASE=%s  FEEDBACK=%s  REGION=%s  RUN_DIR=%s  DEBUG=%s" % (snap_base, feedback, region, run_dir, DEBUG))
+    logging.info("RUN CONFIG: sinks=%s  mergers=%s  galaxies=%s  output=%s" % (SINKS_FILE, MERGERS_FILE, GALAXIES_FILE, outfile))
+
+    extract_galaxy_properties(snap_base, run_dir, outfile=outfile)
+
+    # extract_galaxy_properties writes the pickle in the cwd; move it into the run directory
+    shutil.move(outfile, os.path.join(run_dir, outfile))
+
+
 if __name__ == "__main__":
-    import argparse, shutil, os
-    parser = argparse.ArgumentParser()
-    parser.add_argument("snap_base", help="Path to simulation snapshot directory (also contains groups_NNN dirs)")
-    parser.add_argument("feedback", choices=["FullFeedback", "WeakFeedback", "NoFeedback"], help="Feedback model")
-    parser.add_argument("region", choices=["Rarepeak", "Normal1", "Normal2"], help="Simulation region")
-    args = parser.parse_args()
-    base = "./"
-    base = "%s%s_%s/" % (base, args.region, args.feedback)
-    
-    extract_galaxy_properties(args.snap_base, base)
-    pkl_dir = "%s_%s" % (args.region, args.feedback)
-    os.makedirs(pkl_dir, exist_ok=True)
-    for f in glob.glob("*.pkl"):
-        shutil.move(f, os.path.join(pkl_dir, os.path.basename(f)))
+    run_extraction(SNAP_BASE, REGION, FEEDBACK)

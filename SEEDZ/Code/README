@@ -2,17 +2,19 @@
 
 The full pipeline reads in data from the SEEDZ raw data, using intermediate pickle files to store outputs. The final outputs are stored in hdf5 file. 
 
-Pipeline:
-1. Run CreateSinkPickleFile to generate `sink_particle.pkl` from raw simulation outputs 
-2. Run DetermineMergers.py to create mergers.pkl which is a catalog of all BH mergers detected.
-   The catalog stores, for each BH merger, the sinkID, the merger time, the merger redshift,
-   the primary mass, the secondary mass and the remnant mass. Diagnostics plots are produced too. 
-3. Run `BHs2Galaxies.py` to assign mergers to host galaxies (positions) and snapshots.
-   This script creates the file merger_galaxies.pkl
-4. Run `extract_galaxy_properties_parallel.py` to compute galaxy properties → `galaxy_properties.pkl`.
-5. Run `MBHEnvCatalogGenerator_SEEDZ.py` to build the final HDF5 catalog.
+To run everything: edit the CONFIGURATION block in `MergerPipeline.py`, then `python MergerPipeline.py`.
 
-Dependencies: Python 3, numpy, yt, h5py, pickle.
+Pipeline:
+1. `CreateSinkPickleFile.py`: raw sink_particle_info files → `sink_particle.pkl`, `popii_particles.pkl`
+2. `DetermineMergers.py`: → `mergers.pkl`, a catalogue of all BH mergers detected: sink ID, merger time,
+   redshift, primary mass and secondary mass. Diagnostic plots are produced too.
+3. `BHs2Galaxies.py`: assigns mergers to host positions and snapshots → `merger_galaxies.pkl`
+4. `build_star_formation_table.py`: stellar mass formed in the last 10/100 Myr → `star_formation_table.npz`
+5. `extract_galaxy_properties_parallel.py`: host galaxy properties → `galaxy_properties.pkl`
+6. `MBHEnvCatalogGenerator_SEEDZ.py`: combines the three regions → the final HDF5 catalogue
+7. `../../PlotCatalogueContents.py`: plots of the catalogue
+
+Dependencies: Python 3, numpy, scipy, matplotlib, h5py, yt.
 Outputs: staged `.pkl` files + final `.hdf5` MBH catalog.
 
 

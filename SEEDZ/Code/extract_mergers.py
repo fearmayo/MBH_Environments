@@ -26,12 +26,19 @@ class MergerExtractor:
             idx = np.where(deltas > 0)[0]
 
 
-            #StellarMass in now the remnant mass
-            #MergerMass will be the secondary mass (guaranteed by merger algorithm in the code)
+            #deltas[j] = MergerMass[j+1] - MergerMass[j], so the merger happens between log
+            #entries j and j+1: StellarMass[j] is still the pre-merger (primary) mass.
+            #The jump in MergerMass is the secondary mass (guaranteed by merger algorithm in the code)
+            #StellarMass[j+1] is not used for the remnant because it also includes gas accreted
+            #between the two entries.
             for j in idx:
-                RemnantMass = StellarMass[j]
+                PrimaryMass = StellarMass[j]
                 SecondaryMass = deltas[j]
-                PrimaryMass = RemnantMass - SecondaryMass
+                RemnantMass = PrimaryMass + SecondaryMass
+                #A fast-growing BH can be logged below the mass it had at the merger itself, which would
+                #make the primary the lighter one. Primary is always the heavier BH in the catalogue.
+                if PrimaryMass < SecondaryMass:
+                    PrimaryMass, SecondaryMass = SecondaryMass, PrimaryMass
                 entry = {
                     "SinkID": ID,
                     "Time": times[j],

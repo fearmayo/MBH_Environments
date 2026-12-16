@@ -139,8 +139,8 @@ def input_data(feedback):
             "gas, DM and stars, centred on the subhalo. Otherwise everything within 1 kpc of the MBH. Stars "
             "are PopII and living PopIII particles; PopIII remnants and BHs are excluded. R50 is the 3D "
             "half-mass radius of those stars. Hosts with low-resolution DM within "
-            f"{LOWRES_EXCLUSION_KPC:g} kpc of the MBH, or with stellar mass below {MIN_STELLAR_MASS:g} M_sun, are excluded "
-            "from the catalogue."),
+            f"{LOWRES_EXCLUSION_KPC:g} kpc of the MBH, or with stellar mass below {MIN_STELLAR_MASS:g} M_sun or "
+            f"DM mass below {MIN_HALO_MASS:g} M_sun, are excluded from the catalogue."),
         'VoverSigmaDefinition': (
             "Host stars within R50 of the host centre (see HostDefinition). Bulk velocity removed; "
             "v_rot = mass-weighted mean azimuthal velocity about the stellar angular-momentum axis; "
@@ -165,6 +165,10 @@ LOWRES_EXCLUSION_KPC = 5.0
 
 # Hosts with less stellar mass than this are only a handful of star particles: not resolved, left out.
 MIN_STELLAR_MASS = 1e4   # Msun
+
+# Hosts with less dark matter than this (~1000 particles) are not resolved as galaxies: in NoFeedback they
+# are all satellites, with a median R50 close to the softening length. Left out.
+MIN_HALO_MASS = 1e7      # Msun
 
 
 def _get(g, key):
@@ -215,13 +219,15 @@ def get_binary_information(metadata, feedback):
             raise KeyError(f"{galfile} has no 'LowResDM_dist_kpc' - it predates the low-resolution "
                            "check and the bound-star fix, rerun the extraction")
         highres = {k: v for k, v in data.items() if v["LowResDM_dist_kpc"] >= LOWRES_EXCLUSION_KPC}
-        clean = {k: v for k, v in highres.items() if v["StellarMass"] >= MIN_STELLAR_MASS}
+        stars = {k: v for k, v in highres.items() if v["StellarMass"] >= MIN_STELLAR_MASS}
+        clean = {k: v for k, v in stars.items() if v["HaloMass"] >= MIN_HALO_MASS}
         max_id = max(galaxyresults.keys()) if galaxyresults else 0
         for k, v in clean.items():
             galaxyresults[max_id + k + 1] = v
         print(f"Loaded {galfile}: {len(clean)} of {len(data)} galaxies kept; excluded "
-              f"{len(data) - len(highres)} (low-resolution DM within {LOWRES_EXCLUSION_KPC:g} kpc) and "
-              f"{len(highres) - len(clean)} (stellar mass < {MIN_STELLAR_MASS:g} Msun)")
+              f"{len(data) - len(highres)} (low-resolution DM within {LOWRES_EXCLUSION_KPC:g} kpc), "
+              f"{len(highres) - len(stars)} (stellar mass < {MIN_STELLAR_MASS:g} Msun) and "
+              f"{len(stars) - len(clean)} (DM mass < {MIN_HALO_MASS:g} Msun)")
 
     galaxy_ids = sorted(galaxyresults.keys())
     N = len(galaxy_ids)

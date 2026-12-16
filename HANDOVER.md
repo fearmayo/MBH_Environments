@@ -74,8 +74,9 @@ Note for the group: if R50 is a 3D stellar half-mass radius, M_star(<R50) = M_st
 - **Mass formed**: PopII sinks keep growing after they are created, so this is the mass each star particle
   GAINED in the window, ignoring later mass loss. It can therefore slightly exceed the stellar mass.
 - **Cuts, applied by the generator (no rerun needed to change them):** hosts with a low-resolution DM
-  particle within 5 kpc of the MBH (`LOWRES_EXCLUSION_KPC`) or with stellar mass below 1e4 Msun
-  (`MIN_STELLAR_MASS`) are left out. They stay in the pickles.
+  particle within 5 kpc of the MBH (`LOWRES_EXCLUSION_KPC`), stellar mass below 1e4 Msun
+  (`MIN_STELLAR_MASS`) or DM mass below 1e7 Msun (`MIN_HALO_MASS`, ~1000 particles) are left out.
+  The DM cut removes 322 NoFeedback mergers, all in satellites whose sizes are near the softening length. They stay in the pickles.
 
 ## Bugs fixed on 16 Dec 2026
 1. **Primary BH masses (also in V1.0).** The code took the pre-merger mass as the remnant and then subtracted

@@ -91,13 +91,17 @@ Note for the group: if R50 is a 3D stellar half-mass radius, M_star(<R50) = M_st
 
 ## Open items
 - FullFeedback may be very small: in the Normal1 test only 3 of 18 mergers survived the cuts.
-- SN feedback: the Normal1 WeakFeedback snapshot checked (150) was built without `SNE_PURE_MOMENTUM`, while
-  NoFeedback and FullFeedback (155) have it. UNVERIFIED whether this is intended or affects other runs.
 - Check the other SEEDZ metadata values, e.g. `SpatialResolution`, `MaxRedshift` (20, but mergers reach z = 27).
 - Each merger is its own entry, so one galaxy can appear many times (5966 NoFeedback mergers, 2353 BHs).
 - Tell the groups the halo-mass, total-mass and mass-formed definitions; state that R50 is 3D;
   L-Galaxies may need guidance on "total mass" for a SAM.
 - `nohup.out` is tracked by git and is now 256 MB, over GitHub's 100 MB limit: do not commit it.
+
+## Settled
+- SN feedback is thermal in all runs (John, 16 Dec 2026). Samples of `supernovas.txt` from the 7 runs that have
+  one show only scheme 1 (thermal); Normal1 WeakFeedback and Rarepeak FullFeedback have no such log. The build
+  flags in the snapshots (`SNE_PURE_MOMENTUM` etc.) differ between runs but do not reflect what was used.
+- Committed straight to `main`; no separate branches.
 
 ## Group status (updated after the meeting of 30 Nov 2026)
 - Version 1 of the catalogue is complete with plots. **Version 2.0 deadline: 1 February 2027.**

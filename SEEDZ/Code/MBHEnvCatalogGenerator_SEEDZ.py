@@ -132,8 +132,8 @@ def input_data(feedback):
             "are instantaneous: no delay is added for the unresolved inspiral. Recoil kicks are not included."),
         'Comments': (
             "Seeding is based on a mass-flux prescription and includes both heavy and light seeds. MBH "
-            "dynamics include dynamical friction. Each entry is one merger, so a galaxy that hosts several "
-            "mergers appears several times."),
+            "dynamics include dynamical friction. Supernova feedback is thermal and the same in all SEEDZ runs. "
+            "Each entry is one merger, so a galaxy that hosts several mergers appears several times."),
         'HostDefinition': (
             "Host = the Subfind subhalo within 0.5 kpc of the MBH, if it has dark matter and stars: bound "
             "gas, DM and stars, centred on the subhalo. Otherwise everything within 1 kpc of the MBH. Stars "

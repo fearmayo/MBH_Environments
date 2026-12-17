@@ -2,6 +2,7 @@
 import h5py
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 import argparse
 import logging
 
@@ -58,6 +59,9 @@ V2_FIELDS = {
 # Stellar mass: below 1e4 Msun a host is only a handful of star particles, i.e. not resolved.
 MIN_PLOTTED = {"HostGalaxyMetallicity": 1e-10, "HostGalaxyStellarMass": 1e4}
 
+# Catalogues with fewer mergers than this are drawn as individual points instead of a density map.
+MIN_MERGERS_HEXBIN = 200
+
 BH_LABEL = r"BH Remnant Mass [$\rm{M_\odot}$]"
 
 
@@ -91,7 +95,7 @@ def plot_position(ax, position, remnant, bh_ok):
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlabel(BH_LABEL, fontsize=16)
-    ax.set_ylabel("Galaxies", fontsize=16)
+    ax.set_ylabel("Mergers", fontsize=16)
     ax.legend(fontsize=13, frameon=False)
 
 
@@ -125,10 +129,19 @@ def make_figure(remnant, fields, field_info, outfile):
                      + (f", below plotted range (not shown) {n_low}" if logx else ""))
         if m.sum() == 0:
             ax.text(0.5, 0.5, "no finite values", ha="center", va="center", transform=ax.transAxes)
+        elif len(remnant) < MIN_MERGERS_HEXBIN:
+            ax.scatter(x[m], remnant[m], s=70, color="#440154", alpha=0.6, linewidths=0)
+            ax.set_xscale("log" if logx else "linear")
+            ax.set_yscale("log")
         else:
             hb = ax.hexbin(x[m], remnant[m], gridsize=40, cmap='viridis',
                            xscale='log' if logx else 'linear', yscale='log', bins='log')
-            fig.colorbar(hb, ax=ax, label='Galaxies')
+            # Mergers, not galaxies: a galaxy with several mergers is counted several times
+            cb = fig.colorbar(hb, ax=ax, label='Mergers')
+            cb.locator = LogLocator(subs=(1, 2, 5))
+            cb.formatter = FuncFormatter(lambda v, _: f"{v:g}")
+            cb.update_ticks()
+            cb.ax.yaxis.set_minor_formatter(NullFormatter())
         if key == "HostGalaxyStellarMass":
             ax.set_xlim(left=MIN_PLOTTED[key])
         if key == "HostGalaxyRedshift":
